@@ -518,9 +518,134 @@ export const parseBlockContent = async (
   return topic
 }
 
+// Process single page references and add the referenced page's blocks as children
+export const processSinglePageReference = async (block, recursionDepth = 0) => {
+  // Prevent infinite recursion by using the setting or default to 2
+  const maxDepth = parseInt((logseq.settings?.maxRecursionDepth as string))
+  if (recursionDepth > maxDepth) {
+    return block
+  }
+
+  if (!block.content) {
+    return block
+  }
+
+  if (block.children && block.children.length > 0) {
+    return block
+  }
+  
+  // Check if the block only contains a single page reference and the feature is enabled
+  const expandSinglePageRefs = logseq.settings?.expandSinglePageRefs !== false // Default to true if not set
+  const singlePageRefRegex = /^\s*\[\[([^\[\]]+?)\]\]\s*$/
+  const singlePageMatch = block.content.match(singlePageRefRegex)
+  
+  if (expandSinglePageRefs && singlePageMatch) {
+    // This block only contains a single page reference
+    const pageName = singlePageMatch[1]
+    try {
+      // Fetch the page
+      const page = await logseq.Editor.getPage(pageName)
+      if (page) {
+        // Fetch the page blocks
+        const pageBlocks = await logseq.Editor.getPageBlocksTree(pageName)
+        if (pageBlocks && pageBlocks.length > 0) {
+          for (const childBlock of pageBlocks) {
+            await processAllReferences(childBlock, recursionDepth + 1)
+          }
+          if (block.children && block.children.length == 0) {
+            block.children = pageBlocks
+          }
+        }
+      }
+    } catch (error) {
+      console.error('Error processing single page reference:', error)
+    }
+  }
+  
+  return block
+}
+
+// Process embedded pages and add their blocks as children to the current block
+export const processEmbeddedPages = async (block, recursionDepth = 0) => {
+  // Prevent infinite recursion by using the setting or default to 2
+  const maxDepth = parseInt((logseq.settings?.maxRecursionDepth as string))
+  if (recursionDepth > maxDepth) {
+    return block
+  }
+
+  if (!block.content) {
+    return block
+  }
+
+  if (block.children && block.children.length > 0) {
+    return block
+  }
+
+  // Check for embedded pages
+  const regexEmbedPageRef = /\{\{embed\s+\[\[([^[\]]*?)\]\]\}\}/gi
+  const embedPageMatches = [...block.content.matchAll(regexEmbedPageRef)]
+  
+  if (embedPageMatches.length > 0) {
+    // Process each embedded page
+    for (const match of embedPageMatches) {
+      const pageName = match[1]
+      try {
+        // Fetch the page
+        const page = await logseq.Editor.getPage(pageName)
+        if (page) {
+          // Fetch the page blocks
+          const pageBlocks = await logseq.Editor.getPageBlocksTree(pageName)
+          if (pageBlocks && pageBlocks.length > 0) {
+            // Create a parent block for the embedded page
+            const embeddedPageBlock = {
+              content: `[[${pageName}]]`,
+              children: pageBlocks,
+              properties: {},
+              uuid: `embedded-${pageName}-${Date.now()}`
+            }
+            
+            // Process children recursively
+            if (embeddedPageBlock.children) {
+              for (const childBlock of embeddedPageBlock.children) {
+                await processAllReferences(childBlock, recursionDepth + 1)
+              }
+            }
+            
+            // Add the embedded page block as a child of the current block
+            if (!block.children) {
+              block.children = []
+            }
+            block.children.push(embeddedPageBlock)
+          }
+        }
+      } catch (error) {
+        console.error('Error processing embedded page:', error)
+      }
+    }
+    
+    if (block.children && block.children.length == 1) {
+      block.children = block.children[0].children
+    }
+  }
+  
+  return block
+}
+
+// Process all types of references (embedded pages only)
+export const processAllReferences = async (block, recursionDepth = 0) => {
+  if (!block) return block;
+  
+  // Process embedded pages only (single page refs are handled in walkTransformBlocksFilter)
+  await processSinglePageReference(block, recursionDepth);
+  await processEmbeddedPages(block, recursionDepth);
+}
+
 export const walkTransformBlocksFilter = async (blocks) => {
   if (blocks && blocks.length > 0) {
     for (const it of blocks) {
+      // Process embedded pages in this block
+      await processAllReferences(it)
+      
       // uuid, title, content, properties
       let { children } = it
       children = await children
@@ -705,6 +830,23 @@ export const getSettingsDefinition = (): SettingSchemaDesc[] => {
       type: 'enum',
       enumChoices: ['200', '150', '100', '50'],
       default: '50',
+    },
+    {
+      title: 'Maximum Recursion Depth',
+      key: 'maxRecursionDepth',
+      description:
+        'Maximum depth for processing embedded & single referenced pages to prevent infinite recursion.',
+      type: 'enum',
+      enumChoices: ['1', '2', '3', '4', '5'],
+      default: '3',
+    },
+    {
+      title: 'Expand Single Page References',
+      key: 'expandSinglePageRefs',
+      description:
+        'Automatically expand blocks that only contain a single page reference to include the referenced page content.',
+      type: 'boolean',
+      default: true,
     },
   ]
 }
